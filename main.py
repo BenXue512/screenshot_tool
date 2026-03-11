@@ -1,18 +1,72 @@
 import sys
 import os
 import datetime
+import threading
 
 # Must be set before QApplication to disable High DPI scaling
 # This ensures logical coordinates exactly match physical pixels for perfect 1:1 screenshots across all monitors
 os.environ["QT_ENABLE_HIGHDPI_SCALING"] = "0"
 os.environ["QT_AUTO_SCREEN_SCALE_FACTOR"] = "0"
 
-from PySide6.QtWidgets import QApplication, QMainWindow, QPushButton, QVBoxLayout, QWidget, QLabel, QFileDialog, QMessageBox, QSystemTrayIcon, QHBoxLayout, QColorDialog
-from PySide6.QtCore import Qt, QPoint, QUrl
-from PySide6.QtGui import QPixmap, QClipboard, QFont, QIcon, QColor, QDesktopServices
+from PySide6.QtWidgets import QApplication, QMainWindow, QPushButton, QVBoxLayout, QWidget, QLabel, QFileDialog, QMessageBox, QSystemTrayIcon, QHBoxLayout, QColorDialog, QMenu, QKeySequenceEdit, QDialog, QFormLayout
+from PySide6.QtCore import Qt, QPoint, QUrl, Signal as QtSignal, QObject, QKeyCombination
+from PySide6.QtGui import QPixmap, QClipboard, QFont, QIcon, QColor, QDesktopServices, QAction, QKeySequence
 
 from capture_overlay import CaptureOverlay, grab_all_screens
 from floating_widget import FloatingScreenshot
+
+# Bridge object to emit signals from the hotkey thread to the Qt main thread
+class HotkeyBridge(QObject):
+    region_capture_requested = QtSignal()
+
+hotkey_bridge = HotkeyBridge()
+
+class SettingsDialog(QDialog):
+    def __init__(self, parent, current_hotkey_str, current_color):
+        super().__init__(parent)
+        self.setWindowTitle("设置")
+        self.setFixedSize(300, 160)
+        
+        layout = QFormLayout(self)
+        
+        # Hotkey edit
+        self.hotkey_edit = QKeySequenceEdit()
+        # Reverse-convert current pynput string to display
+        display = current_hotkey_str.replace('<ctrl>', 'Ctrl').replace('<alt>', 'Alt').replace('<shift>', 'Shift').replace('<cmd>', 'Meta').replace('+', '+')
+        # Clean up for QKeySequence
+        parts = display.split('+')
+        clean_parts = [p.strip().capitalize() if len(p.strip()) == 1 else p.strip() for p in parts]
+        self.hotkey_edit.setKeySequence(QKeySequence('+'.join(clean_parts)))
+        layout.addRow("快捷键:", self.hotkey_edit)
+        
+        # Border color
+        self._color = QColor(current_color)
+        self.color_btn = QPushButton()
+        self.color_btn.setFixedHeight(25)
+        self.color_btn.setStyleSheet(f"background-color: {self._color.name()}; border: 1px solid #aaa;")
+        self.color_btn.clicked.connect(self.pick_color)
+        layout.addRow("边框颜色:", self.color_btn)
+        
+        # Buttons
+        btn_layout = QHBoxLayout()
+        ok_btn = QPushButton("确定")
+        ok_btn.clicked.connect(self.accept)
+        cancel_btn = QPushButton("取消")
+        cancel_btn.clicked.connect(self.reject)
+        btn_layout.addWidget(ok_btn)
+        btn_layout.addWidget(cancel_btn)
+        layout.addRow(btn_layout)
+    
+    def pick_color(self):
+        color = QColorDialog.getColor(self._color, self, "选择边框颜色")
+        if color.isValid():
+            self._color = color
+            self.color_btn.setStyleSheet(f"background-color: {self._color.name()}; border: 1px solid #aaa;")
+    
+    def get_values(self):
+        seq = self.hotkey_edit.keySequence()
+        pynput_str = self.parent().qkeysequence_to_pynput(seq) if not seq.isEmpty() else None
+        return pynput_str, self._color
 
 class ScreenshotApp(QMainWindow):
     def __init__(self):
@@ -28,10 +82,26 @@ class ScreenshotApp(QMainWindow):
         self.setCentralWidget(central_widget)
         layout = QVBoxLayout(central_widget)
 
-        # Title Label
+        # Top bar with title + gear
+        top_bar = QHBoxLayout()
         self.title_label = QLabel("Screenshot Tool")
         self.title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(self.title_label)
+        top_bar.addStretch()
+        top_bar.addWidget(self.title_label)
+        top_bar.addStretch()
+        
+        self.settings_btn = QPushButton("⚙")
+        self.settings_btn.setFixedSize(28, 28)
+        self.settings_btn.setStyleSheet("font-size: 16px; border: none;")
+        self.settings_btn.clicked.connect(self.open_settings)
+        top_bar.addWidget(self.settings_btn)
+        layout.addLayout(top_bar)
+        
+        # Hotkey Hint
+        self.hotkey_label = QLabel("快捷键: Ctrl+Alt+S 区域截图")
+        self.hotkey_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.hotkey_label.setStyleSheet("color: #666; font-size: 9pt;")
+        layout.addWidget(self.hotkey_label)
 
         # Region Capture Button
         self.region_btn = QPushButton("Capture Region")
@@ -43,26 +113,19 @@ class ScreenshotApp(QMainWindow):
         self.full_screen_btn.clicked.connect(self.capture_full_screen)
         layout.addWidget(self.full_screen_btn)
         
-        # Border Color Selection
-        border_layout = QHBoxLayout()
-        self.color_label = QLabel("Border Color:")
-        border_layout.addWidget(self.color_label)
-        
-        self.color_btn = QPushButton()
-        self.color_btn.setFixedSize(30, 20)
-        self.border_color = QColor(0, 150, 255) # Default blue
-        self.update_color_btn_style()
-        self.color_btn.clicked.connect(self.choose_color)
-        border_layout.addWidget(self.color_btn)
-        
-        layout.addLayout(border_layout)
-        
         # Overlay reference
+        self.border_color = QColor(0, 150, 255) # Default blue
 
         self.overlay = None
         
+        # Capture in progress guard (prevents double-trigger)
+        self.capture_in_progress = False
+        
         # References for floating images so they don't get garbage collected
         self.floating_windows = []
+        
+        # Current hotkey string for pynput
+        self.current_hotkey_str = '<ctrl>+<alt>+s'
         
         # Setup System Tray for notifications
         self.tray_icon = QSystemTrayIcon(self)
@@ -83,15 +146,120 @@ class ScreenshotApp(QMainWindow):
         # Track the last saved file path for opening on click
         self.last_saved_path = ""
         self.tray_icon.messageClicked.connect(self.open_saved_folder)
+        
+        # Tray context menu
+        tray_menu = QMenu()
+        action_region = QAction("区域截图 (Ctrl+Alt+S)", self)
+        action_region.triggered.connect(self.start_region_capture)
+        tray_menu.addAction(action_region)
+        
+        action_full = QAction("全屏截图", self)
+        action_full.triggered.connect(self.capture_full_screen)
+        tray_menu.addAction(action_full)
+        
+        tray_menu.addSeparator()
+        
+        action_show = QAction("显示主窗口", self)
+        action_show.triggered.connect(self.show)
+        tray_menu.addAction(action_show)
+        
+        action_exit = QAction("退出", self)
+        action_exit.triggered.connect(self.full_quit)
+        tray_menu.addAction(action_exit)
+        
+        self.tray_icon.setContextMenu(tray_menu)
+        
+        # Connect global hotkey bridge (use UniqueConnection to prevent double-connect)
+        hotkey_bridge.region_capture_requested.connect(self.start_region_capture, Qt.ConnectionType.UniqueConnection)
+        
+        # Start the global hotkey listener in a background thread
+        self._hotkey_listener = None
+        self.start_hotkey_listener()
 
-    def update_color_btn_style(self):
-        self.color_btn.setStyleSheet(f"background-color: {self.border_color.name()}; border: 1px solid #aaa;")
+    def open_settings(self):
+        dialog = SettingsDialog(self, self.current_hotkey_str, self.border_color)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            new_hotkey_str, new_color = dialog.get_values()
+            
+            if new_color.isValid():
+                self.border_color = new_color
+            
+            if new_hotkey_str and new_hotkey_str != self.current_hotkey_str:
+                self.current_hotkey_str = new_hotkey_str
+                display_str = dialog.hotkey_edit.keySequence().toString()
+                self.hotkey_label.setText(f"快捷键: {display_str} 区域截图")
+                self.start_hotkey_listener()
 
-    def choose_color(self):
-        color = QColorDialog.getColor(self.border_color, self, "Choose Border Color")
-        if color.isValid():
-            self.border_color = color
-            self.update_color_btn_style()
+    def apply_custom_hotkey(self, seq_str):
+        seq = QKeySequence(seq_str)
+        if seq.isEmpty():
+            return
+        pynput_str = self.qkeysequence_to_pynput(seq)
+        if pynput_str:
+            self.current_hotkey_str = pynput_str
+            display_str = seq.toString()
+            self.hotkey_label.setText(f"快捷键: {display_str} 区域截图")
+            self.start_hotkey_listener()
+
+    def qkeysequence_to_pynput(self, seq: QKeySequence):
+        """Convert a QKeySequence to a pynput HotKey parse string like '<ctrl>+<alt>+s'"""
+        text = seq.toString().lower() # e.g. "Ctrl+Alt+S" -> "ctrl+alt+s"
+        parts = text.split('+')
+        pynput_parts = []
+        for p in parts:
+            p = p.strip()
+            if p in ('ctrl', 'control'):
+                pynput_parts.append('<ctrl>')
+            elif p in ('alt',):
+                pynput_parts.append('<alt>')
+            elif p in ('shift',):
+                pynput_parts.append('<shift>')
+            elif p in ('meta', 'win', 'super'):
+                pynput_parts.append('<cmd>')
+            elif len(p) == 1:
+                pynput_parts.append(p)
+            elif p.startswith('f') and p[1:].isdigit():
+                # Function keys like f1, f2, ...
+                pynput_parts.append(f'<{p}>')
+            else:
+                pynput_parts.append(p)
+        return '+'.join(pynput_parts)
+
+    def start_hotkey_listener(self):
+        from pynput import keyboard
+        
+        # Stop existing listener if running
+        if self._hotkey_listener is not None:
+            self._hotkey_listener.stop()
+            self._hotkey_listener = None
+        
+        def on_hotkey():
+            hotkey_bridge.region_capture_requested.emit()
+        
+        hotkey_combo = keyboard.HotKey(
+            keyboard.HotKey.parse(self.current_hotkey_str),
+            on_hotkey
+        )
+        
+        def on_press(key):
+            hotkey_combo.press(self._canonical(key))
+        
+        def on_release(key):
+            hotkey_combo.release(self._canonical(key))
+        
+        self._hotkey_listener = keyboard.Listener(
+            on_press=on_press,
+            on_release=on_release
+        )
+        self._hotkey_listener.daemon = True
+        self._hotkey_listener.start()
+    
+    def _canonical(self, key):
+        from pynput import keyboard
+        try:
+            return self._hotkey_listener.canonical(key)
+        except Exception:
+            return key
 
     def show_tray_message(self, file_path):
         self.last_saved_path = file_path
@@ -110,18 +278,41 @@ class ScreenshotApp(QMainWindow):
             QDesktopServices.openUrl(QUrl.fromLocalFile(folder_path))
 
     def start_region_capture(self):
+        # Guard: prevent double-trigger
+        if self.capture_in_progress:
+            return
+        self.capture_in_progress = True
+        
         self.hide() # Hide main window before capturing
         
         # Give UI a moment to hide
         QApplication.processEvents()
         
+        # Clean up old overlay if it exists
+        if self.overlay is not None:
+            self.overlay.close()
+            self.overlay.deleteLater()
+            self.overlay = None
+        
         # Create and show the overlay
         self.overlay = CaptureOverlay()
         self.overlay.capture_finished.connect(self.on_capture_finished)
-        self.overlay.capture_cancelled.connect(self.show) # Reshow main window if cancelled
+        self.overlay.capture_cancelled.connect(self.on_capture_cancelled)
         self.overlay.show()
 
+    def on_capture_cancelled(self):
+        if self.overlay is not None:
+            self.overlay.close()
+            self.overlay.deleteLater()
+            self.overlay = None
+        self.capture_in_progress = False
+        self.show()
+
     def capture_full_screen(self):
+        if self.capture_in_progress:
+            return
+        self.capture_in_progress = True
+        
         self.hide()
         QApplication.processEvents()
         
@@ -140,7 +331,13 @@ class ScreenshotApp(QMainWindow):
             clipboard.setPixmap(pixmap)
             
             # Auto-save to 'pic' folder with current timestamp
-            pic_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pic")
+            if getattr(sys, 'frozen', False):
+                # If running as an EXE, save 'pic' folder next to the EXE
+                pic_dir = os.path.join(os.path.dirname(sys.executable), "pic")
+            else:
+                # If running as a script, save 'pic' folder in the script directory
+                pic_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pic")
+                
             if not os.path.exists(pic_dir):
                 os.makedirs(pic_dir)
                 
@@ -171,12 +368,52 @@ class ScreenshotApp(QMainWindow):
             floating_img.show()
             self.floating_windows.append(floating_img)
             
-            # Optional: Show a subtle tray notification instead of a blocking message box if requested?
-            # Or just skip the blocking popup entirely since the float is right there!
-            # I will omit the blocking popup because the visual float is clear confirmation.
-            
-        # Do not reshow main, keep it hidden while tools are floating (or reshow it, up to design!)
-        # self.show()
+        # Clean up overlay
+        if self.overlay is not None:
+            self.overlay.close()
+            self.overlay.deleteLater()
+            self.overlay = None
+        
+        # Reset capture guard
+        self.capture_in_progress = False
+        # Do not reshow main, keep it hidden while tools are floating
+        # The user can use the hotkey or tray icon to trigger more captures
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self.full_quit()
+        else:
+            super().keyPressEvent(event)
+
+    def full_quit(self):
+        """Completely quit the application and clean up all resources."""
+        # Stop the hotkey listener
+        if self._hotkey_listener is not None:
+            self._hotkey_listener.stop()
+            self._hotkey_listener = None
+        
+        # Close all floating windows and their toolbars
+        for fw in self.floating_windows:
+            try:
+                fw.close()
+            except Exception:
+                pass
+        self.floating_windows.clear()
+        
+        # Clean up overlay
+        if self.overlay is not None:
+            self.overlay.close()
+            self.overlay = None
+        
+        # Hide and remove tray icon
+        self.tray_icon.hide()
+        
+        # Quit the application
+        QApplication.instance().quit()
+
+    def closeEvent(self, event):
+        self.full_quit()
+        event.accept()
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
@@ -184,6 +421,9 @@ if __name__ == "__main__":
     # Force a standard Chinese font to prevent fallback font mixing (which causes inconsistent font weights)
     font = QFont("Microsoft YaHei", 10)
     app.setFont(font)
+    
+    # Prevent app from quitting when the last window closes (keep tray icon alive)
+    app.setQuitOnLastWindowClosed(False)
     
     window = ScreenshotApp()
     window.show()
